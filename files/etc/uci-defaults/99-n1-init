@@ -1,0 +1,24 @@
+#!/bin/sh
+
+# Disable IPv6 RA/DHCPv6 on lan (keep IPv4 DHCP for initial USB boot)
+uci -q set dhcp.lan.ra='disabled'
+uci -q set dhcp.lan.dhcpv6='disabled'
+uci -q set dhcp.lan.ndp='disabled'
+uci -q delete dhcp.lan.ra_flags
+uci commit dhcp
+[ -x /etc/init.d/odhcpd ] && /etc/init.d/odhcpd disable
+
+# Keep dockerd disabled by default (start manually when needed) and use shared partition
+[ -x /etc/init.d/dockerd ] && /etc/init.d/dockerd disable
+uci -q set dockerd.globals.data_root='/mnt/mmcblk2p4/docker/'
+uci commit dockerd
+
+# Remove unused Wi-Fi and Rockchip autoload entries from /etc/modules.d
+rm -f /etc/modules.d/8189fs /etc/modules.d/ath10k* /etc/modules.d/bcmdhd \
+      /etc/modules.d/brcmfmac /etc/modules.d/brcmutil /etc/modules.d/drm-rockchip \
+      /etc/modules.d/mt76* /etc/modules.d/mt79* /etc/modules.d/panfrost \
+      /etc/modules.d/rk_* /etc/modules.d/rt2500-usb /etc/modules.d/rt2800-usb \
+      /etc/modules.d/rt2x00-usb /etc/modules.d/rtl8188* /etc/modules.d/rtw88_* \
+      /etc/modules.d/snd-rk* /etc/modules.d/ssv6051
+
+exit 0
