@@ -1,0 +1,172 @@
+#!/bin/sh
+set -e
+
+is_ipv4() {
+    echo "$1" | grep -Eq '^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$'
+}
+
+confirm_yes() {
+    _prompt="$1"
+    while :; do
+        printf "%s [Y/n]: " "${_prompt}"
+        IFS= read -r _ans || exit 0
+        case "${_ans}" in
+            ""|y|Y) return 0 ;;
+            n|N)    return 1 ;;
+            *)      echo "Please enter y or n (Ctrl+C to cancel)." ;;
+        esac
+    done
+}
+
+prompt_ipv4() {
+    _label="$1"
+    _default="${2:-}"
+    while :; do
+        if [ -n "${_default}" ]; then
+            printf "%s [%s]: " "${_label}" "${_default}" >&2
+        else
+            printf "%s: " "${_label}" >&2
+        fi
+        IFS= read -r _val || return 1
+        if [ -z "${_val}" ] && [ -n "${_default}" ]; then
+            _val="${_default}"
+        fi
+        if is_ipv4 "${_val}"; then
+            printf "%s" "${_val}"
+            return 0
+        fi
+        echo "Invalid IPv4 address, please try again (Ctrl+C to cancel)." >&2
+    done
+}
+
+svc_state() {
+    _svc="/etc/init.d/$1"
+    if [ ! -x "${_svc}" ]; then
+        printf "not installed"
+        return 0
+    fi
+    "${_svc}" running >/dev/null 2>&1 && _r="running" || _r="stopped"
+    "${_svc}" enabled >/dev/null 2>&1 && _e="enabled" || _e="disabled"
+    printf "%s, %s" "${_r}" "${_e}"
+}
+
+# Inspect current status
+root_dev="$(df / | awk 'NR==2 {print $1}')"
+part_prefix="$(echo "${root_dev##*/}" | sed 's/[0-9][0-9]*$//')"
+target_data_root=""
+if [ -n "${part_prefix}" ]; then
+    target_data_root="/mnt/${part_prefix}4/docker/"
+fi
+
+docker_state="$(svc_state dockerd)"
+odhcpd_state="$(svc_state odhcpd)"
+cur_data_root="$(uci -q get dockerd.@globals[0].data_root || echo '(none)')"
+cur_ra="$(uci -q get dhcp.lan.ra || echo '(unset)')"
+cur_dhcpv6="$(uci -q get dhcp.lan.dhcpv6 || echo '(unset)')"
+
+echo ""
+echo "=== Current Status ==="
+echo "  Root disk  : ${root_dev:-unknown}${target_data_root:+  (target docker data_root: ${target_data_root})}"
+echo "  dockerd    : ${docker_state}  (data_root: ${cur_data_root})"
+echo "  odhcpd     : ${odhcpd_state}  (lan IPv6 RA: ${cur_ra}, DHCPv6: ${cur_dhcpv6})"
+
+echo ""
+echo "=== Step 1: Required Setup ==="
+echo "  - Stop and disable dockerd"
+if [ -n "${target_data_root}" ]; then
+    echo "  - Set dockerd data_root to ${target_data_root}"
+fi
+echo "  - Disable LAN IPv6 RA/DHCPv6 and stop/disable odhcpd"
+echo ""
+
+if ! confirm_yes "Proceed?"; then
+    echo "Cancelled, no changes made."
+    exit 0
+fi
+
+if [ -x /etc/init.d/dockerd ]; then
+    /etc/init.d/dockerd stop 2>/dev/null || true
+    /etc/init.d/dockerd disable 2>/dev/null || true
+    echo "[OK] dockerd stopped and disabled."
+fi
+
+if [ -n "${target_data_root}" ] && [ -f /etc/config/dockerd ]; then
+    uci -q set dockerd.@globals[0].data_root="${target_data_root}"
+    uci commit dockerd
+    echo "[OK] dockerd data_root set to ${target_data_root}"
+fi
+
+if [ -f /etc/config/dhcp ]; then
+    uci -q set dhcp.lan.ra='disabled'
+    uci -q set dhcp.lan.dhcpv6='disabled'
+    uci -q set dhcp.lan.ndp='disabled'
+    uci -q delete dhcp.lan.ra_flags 2>/dev/null || true
+    uci commit dhcp
+fi
+if [ -x /etc/init.d/odhcpd ]; then
+    /etc/init.d/odhcpd stop 2>/dev/null || true
+    /etc/init.d/odhcpd disable 2>/dev/null || true
+fi
+echo "[OK] IPv6 RA/DHCPv6 and odhcpd disabled."
+
+# Step 2: Optional bypass-router LAN setup
+cur_ip="$(uci -q get network.lan.ipaddr || echo '(none)')"
+cur_gw="$(uci -q get network.lan.gateway || echo '(none)')"
+cur_dns="$(uci -q get network.lan.dns || echo '(none)')"
+cur_ignore="$(uci -q get dhcp.lan.ignore || true)"
+[ "${cur_ignore}" = "1" ] && cur_dhcp4="disabled" || cur_dhcp4="enabled"
+
+echo ""
+echo "=== Step 2: Bypass-Router LAN Setup ==="
+echo "  Current LAN: IP=${cur_ip}, Gateway=${cur_gw}, DNS=${cur_dns}, DHCPv4=${cur_dhcp4}"
+echo ""
+
+if ! confirm_yes "Configure bypass-router LAN?"; then
+    echo "Skipped LAN configuration. Done."
+    exit 0
+fi
+
+LAN_IP="$(prompt_ipv4 "LAN IP")"
+guess_gw="${LAN_IP%.*}.1"
+if [ "${guess_gw}" = "${LAN_IP}" ]; then
+    guess_gw=""
+fi
+GATEWAY="$(prompt_ipv4 "Gateway" "${guess_gw}")"
+DNS="$(prompt_ipv4 "DNS" "${GATEWAY}")"
+
+echo ""
+echo "Save settings:"
+echo "  LAN IP   : ${LAN_IP}"
+echo "  Gateway  : ${GATEWAY}"
+echo "  DNS      : ${DNS}"
+echo "  DHCPv4   : disabled (ignore=1)"
+
+if ! confirm_yes "Proceed?"; then
+    echo "Cancelled, no network changes made."
+    exit 0
+fi
+
+uci set network.lan.ipaddr="${LAN_IP}"
+if ! uci -q get network.lan.netmask >/dev/null 2>&1; then
+    uci set network.lan.netmask='255.255.255.0'
+fi
+uci set network.lan.gateway="${GATEWAY}"
+uci -q delete network.lan.dns 2>/dev/null || true
+uci add_list network.lan.dns="${DNS}"
+uci commit network
+
+uci set dhcp.lan.ignore='1'
+uci commit dhcp
+
+echo "[OK] Network settings saved (not applied yet to keep SSH alive)."
+
+# Step 3: Power off
+echo ""
+echo "=== Step 3: Power Off ==="
+if confirm_yes "Power off now (recommended before moving N1 to main router)?"; then
+    echo "Syncing disks and powering off..."
+    sync
+    poweroff
+else
+    echo "Done. Run '/etc/init.d/dnsmasq reload && /etc/init.d/network reload' or 'reboot' when ready."
+fi
