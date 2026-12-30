@@ -2,8 +2,8 @@ config defaults
 	option input 'REJECT'
 	option output 'ACCEPT'
 	option forward 'REJECT'
-	option flow_offloading '1'
-	option fullcone '1'
+	option flow_offloading '0'
+	option fullcone '0'
 	option fullcone6 '0'
 
 config zone
@@ -13,3 +13,4 @@ config zone
 	option output 'ACCEPT'
 	option forward 'ACCEPT'
 	option masq '1'
+	option mtu_fix '1'
