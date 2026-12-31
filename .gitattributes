@@ -1,0 +1,3 @@
+*.sh text eol=lf
+files/etc/** text eol=lf
+files/usr/sbin/* text eol=lf
